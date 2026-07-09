@@ -1,6 +1,6 @@
-"""Agent 执行引擎 · Anthropic-compatible tool loop"""
+"""Agent 执行引擎 · Ollama OpenAI-compatible tool loop"""
 from pathlib import Path
-import os, time, json, asyncio
+import time, json, asyncio
 from .config import Config
 from .memory import MemoryManager
 from .tools import ToolRegistry
@@ -29,50 +29,62 @@ class AgentRunner:
         path = Path(self.agent_def["path"]) / "AGENTS.md"
         if path.exists():
             return path.read_text(encoding="utf-8")
-        return ""
+        return f"You are {self.agent_id}, a banking AI agent."
 
     def _load_context(self) -> list[dict]:
-        """加载最近记忆作为上下文"""
         texts = self.memory.load_recent(limit_tokens=self.agent_def.get("memory_max_tokens", 8000))
-        return [{"role": "user", "content": t} for t in texts[:3]]
+        return [{"role": "assistant", "content": t} for t in texts[:2]]
 
     async def _tool_loop(self, messages: list) -> dict:
-        """核心: 模型调用 → 工具执行 → 结果回传 → 循环"""
+        """Ollama tool loop: 模型调用 → 工具执行 → 结果回传"""
         max_turns = self.agent_def.get("max_turns", 30)
-        for turn in range(max_turns):
-            response = await self._call_model(messages)
-            tool_calls = self._extract_tool_calls(response)
-            if tool_calls:
-                messages.append({"role": "assistant", "content": response.get("text", ""), "tool_calls": tool_calls})
-                for tc in tool_calls:
-                    result = await self.tools.execute(tc["name"], tc["parameters"])
-                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": json.dumps(result, ensure_ascii=False)})
-            else:
-                return {"text": response.get("text", ""), "turns": turn + 1, "agent": self.agent_id}
-        return {"text": response.get("text", ""), "turns": max_turns, "agent": self.agent_id, "truncated": True}
+        model = self.agent_def.get("model", self.config.default_model)
+        tools = self.tools.as_openai_schema()
 
-    async def _call_model(self, messages: list) -> dict:
-        """调用 LLM API (Anthropic-compatible via proxy)"""
-        import httpx
-        async with httpx.AsyncClient(timeout=120) as client:
-            resp = await client.post(
-                f"{self.config.api_base}/v1/messages",
-                headers={"x-api-key": self.config.api_key, "anthropic-version": "2023-06-01"},
-                json={
-                    "model": self.agent_def.get("model", self.config.default_model),
-                    "max_tokens": self.agent_def.get("max_tokens", 4096),
-                    "messages": messages,
-                    "tools": self.tools.as_anthropic_schema(),
+        for turn in range(max_turns):
+            response = await self._call_ollama(messages, model, tools)
+            msg = response.get("message", {})
+            tool_calls = msg.get("tool_calls", [])
+
+            if tool_calls:
+                messages.append(msg)
+                for tc in tool_calls:
+                    func = tc.get("function", {})
+                    result = await self.tools.execute(func.get("name", ""), json.loads(func.get("arguments", "{}")))
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", ""),
+                        "content": json.dumps(result, ensure_ascii=False)
+                    })
+            else:
+                return {
+                    "text": msg.get("content", ""),
+                    "turns": turn + 1,
+                    "agent": self.agent_id,
+                    "model": model
                 }
-            )
+
+        return {
+            "text": msg.get("content", ""),
+            "turns": max_turns,
+            "agent": self.agent_id,
+            "model": model,
+            "truncated": True
+        }
+
+    async def _call_ollama(self, messages: list, model: str, tools: list) -> dict:
+        """Ollama /api/chat (OpenAI-compatible)"""
+        import httpx
+        body = {"model": model, "messages": messages, "stream": False}
+        if tools:
+            body["tools"] = tools
+        async with httpx.AsyncClient(timeout=300) as client:
+            resp = await client.post(f"{self.config.api_base}/api/chat", json=body)
+            resp.raise_for_status()
             return resp.json()
 
-    def _extract_tool_calls(self, response: dict) -> list:
-        """从 Anthropic response 提取 tool_use blocks"""
-        blocks = response.get("content", [])
-        return [b for b in blocks if b.get("type") == "tool_use"]
-
     def _save_execution(self, prompt: str, result: dict):
-        """记录执行日志"""
-        log = {"agent": self.agent_id, "prompt": prompt, "result": result, "timestamp": time.time()}
-        self.memory.save(f"execution_{int(time.time())}.json", json.dumps(log, ensure_ascii=False, indent=2))
+        log = {"agent": self.agent_id, "prompt": prompt, "result": result,
+               "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        self.memory.save(f"exec_{time.strftime('%Y%m%d_%H%M%S')}.json",
+                        json.dumps(log, ensure_ascii=False, indent=2))

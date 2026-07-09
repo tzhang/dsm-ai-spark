@@ -1,18 +1,23 @@
-"""配置管理 · 环境变量 + agent 注册表"""
-import os, yaml
+"""配置管理 · Ollama + Qwen 后端"""
+import os
 from pathlib import Path
 
 class Config:
     def __init__(self, config_path: Path = None):
-        self.api_base = os.environ.get("ANTHROPIC_BASE_URL", "http://127.0.0.1:15721")
-        self.api_key = os.environ.get("ANTHROPIC_AUTH_TOKEN", "PROXY_MANAGED")
-        self.default_model = os.environ.get("ANTHROPIC_DEFAULT_SONNET_MODEL", "claude-sonnet-4-6")
+        # Ollama 默认配置
+        self.api_base = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
+        self.api_key = "ollama"  # Ollama 无需认证
+        self.default_model = os.environ.get("DSM_MODEL", "qwen3:14b")
+        self.light_model = "qwen3:8b"       # 轻量(合规扫描等)
+        self.deep_model = "qwen3:32b"       # 深度(产业链调研等)
+        self.embed_model = "nomic-embed-text"
         self.default_agent = "branch-butler"
         self.prompt_dir = ".claude/jobs/prompts"
         self.response_dir = ".claude/jobs/responses"
         self.loop_registry_path = Path(".claude/agents/data-steward/memory/loop_registry.md")
         self.agent_registry = {}
         if config_path and config_path.exists():
+            import yaml
             with open(config_path) as f:
                 data = yaml.safe_load(f)
                 for agent in data.get("agents", []):
@@ -21,7 +26,12 @@ class Config:
     def get_agent(self, agent_id: str) -> dict:
         if agent_id in self.agent_registry:
             return self.agent_registry[agent_id]
-        return {"id": agent_id, "path": f"agents/{agent_id}", "model": self.default_model, "tools": ["Read", "Write", "Bash", "WebSearch"], "memory_max_tokens": 8000, "max_turns": 30}
+        return {
+            "id": agent_id, "path": f"agents/{agent_id}",
+            "model": self.default_model,
+            "tools": ["Read", "Write", "Bash", "WebSearch"],
+            "memory_max_tokens": 8000, "max_turns": 30
+        }
 
 _config = None
 def get_config() -> Config:

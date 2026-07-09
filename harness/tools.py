@@ -18,8 +18,15 @@ class ToolRegistry:
         except Exception as e:
             return {"error": str(e)}
 
-    def as_anthropic_schema(self) -> list[dict]:
-        return [v.SCHEMA for v in self._tools.values()] if hasattr(next(iter(self._tools.values())), 'SCHEMA') else []
+    def as_openai_schema(self) -> list:
+        schemas = []
+        for name, impl in self._tools.items():
+            s = getattr(impl, 'SCHEMA', getattr(impl, '_openai_schema', None))
+            if s:
+                if 'input_schema' in s:  # Anthropic format → OpenAI format
+                    s = {"type":"function","function":{"name":s["name"],"description":s["description"],"parameters":s["input_schema"]}}
+                schemas.append(s)
+        return schemas
 
 # ═══ 工具实现 ═══
 
